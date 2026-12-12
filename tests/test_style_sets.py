@@ -164,7 +164,7 @@ class PortableStyleSetTests(unittest.TestCase):
             with patch.object(som, "_open_folder") as open_folder:
                 response = self.post("open-folder", target="presets")
                 self.assertEqual(response.status_code, 200)
-                open_folder.assert_called_once_with(copied / "presets")
+                open_folder.assert_called_once_with((copied / "presets").resolve())
 
     def test_legacy_presets_migrate_without_changing_original_csv(self):
         before = self.path.read_bytes()
