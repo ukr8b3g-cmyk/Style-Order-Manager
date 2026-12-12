@@ -67,7 +67,7 @@ const initialStyles = [
             window.readCount = 0;
             Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
                 readText: () => { window.readCount++; return new Promise(resolve => { window.releasePaste = resolve; }); },
-                writeText: async () => {},
+                writeText: async text => { window.copiedText = text; },
             } });
         }, configuredRoot);
         await page.addStyleTag({ content: css });
@@ -86,6 +86,49 @@ const initialStyles = [
     }
 
     try {
+        await scenario("copy prompts directly from a collapsed card", "", null, async ({ page, apiCalls }) => {
+            const cards = page.locator(".style-editor-card");
+            const alpha = cards.first(), beta = cards.last();
+            const toggle = alpha.locator('[data-action="toggle"]');
+            const copy = alpha.locator('.style-editor-card-heading [data-action="copy"]');
+            const clipboard = () => page.evaluate(() => window.copiedText);
+            await toggle.click();
+            for (const width of [1200, 360]) {
+                await page.setViewportSize({ width, height: 800 });
+                for (const card of await cards.all()) {
+                    const heading = card.locator(".style-editor-card-heading");
+                    const box = await heading.boundingBox();
+                    const copyBox = await heading.locator('[data-action="copy"]').boundingBox();
+                    const deleteBox = await heading.locator('[data-action="delete"]').boundingBox();
+                    assert.ok(Math.abs(box.x + box.width - deleteBox.x - deleteBox.width) <= 1);
+                    assert.ok(copyBox.x + copyBox.width <= deleteBox.x);
+                    assert.ok(Math.abs(copyBox.y + copyBox.height / 2 - deleteBox.y - deleteBox.height / 2) <= 1);
+                }
+            }
+            await copy.focus();
+            await copy.press("Enter");
+            assert.equal(await clipboard(), "original\nnegative");
+            assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+            assert.equal(await page.locator("#style-editor-save").isDisabled(), true);
+
+            await beta.locator('.style-editor-card-heading [data-action="copy"]').click();
+            assert.equal(await clipboard(), "second");
+            await toggle.click();
+            await alpha.locator('[data-field="prompt"]').fill("  ");
+            const negative = alpha.locator('[data-field="negative_prompt"]');
+            await negative.fill("  new\nnegative  ");
+            await toggle.click();
+            await copy.click();
+            assert.equal(await clipboard(), "  new\nnegative  ");
+            await toggle.click();
+            await negative.fill("");
+            await toggle.click();
+            await copy.click();
+            assert.equal(await clipboard(), "  new\nnegative  ");
+            assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+            assert.equal(apiCalls.filter(call => call.action === "/save").length, 0);
+        });
+
         await scenario("completed native edits refresh both generation tabs without focus", "", null, async ({ page }) => {
             const result = await page.evaluate(() => {
                 const tabs = ["txt2img", "img2img"];

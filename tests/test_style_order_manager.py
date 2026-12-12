@@ -34,6 +34,7 @@ sys.modules.update({"modules": modules, "modules.shared": shared, "modules.scrip
 spec = importlib.util.spec_from_file_location("som_under_test", ROOT / "scripts/style_order_manager.py")
 som = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(som)
+som.PRESET_PATH = None
 STYLE = [{"name": "猫,\"style\"", "prompt": "positive,\"quote\"\n二行目", "negative_prompt": "bad\r\nline"}]
 NEW = [{"name": "New", "prompt": "edited", "negative_prompt": ""}]
 
@@ -46,6 +47,41 @@ def gradio_host(auth=None):
 
 
 class AllGenerationStylesTests(unittest.TestCase):
+    @unittest.skipIf(som._PLAIN_STYLE_CHOICES, "Generation dropdowns use plain labels on Gradio 3")
+    def test_infotext_paste_restores_dropdown_keys_without_switching_sets(self):
+        row = namedtuple("Row", "name prompt negative_prompt path")
+        db = types.SimpleNamespace(default_path="primary.csv", no_style=row("None", "", "", None), styles={
+            "A": row("A", "primary", "", "primary.csv"),
+            "External": row("External", "secondary", "", "extra.csv"),
+        })
+        catalog = {"active": "first", "sets": {
+            "first": {"name": "One"},
+            "second": {"name": "Two", "styles": [{"name": "A", "prompt": "other", "negative_prompt": ""}]},
+        }}
+
+        def connect_paste(prompt, dropdown):
+            def paste_func(value):
+                return [gr.update(value="prompt"), gr.update() if value is None else gr.update(value=value)]
+
+            gr.Button().click(fn=paste_func, inputs=prompt, outputs=[prompt, dropdown])
+
+        with patch.object(shared, "prompt_styles", db, create=True):
+            choices = som._all_generation_choices(db, catalog)
+            with gr.Blocks(analytics_enabled=False) as demo:
+                for tab in ("txt2img", "img2img"):
+                    prompt = gr.Textbox()
+                    dropdown = gr.Dropdown(choices, multiselect=True, elem_id=f"{tab}_styles")
+                    connect_paste(prompt, dropdown)
+
+            som._bind_generation_style_paste(demo)
+            for block in demo.fns.values():
+                self.assertEqual(block.fn(["External", "A"]), [
+                    gr.update(value="prompt"), gr.update(value=["External", choices[0][1]]),
+                ])
+                self.assertEqual(block.fn([])[1], gr.update(value=[]))
+                self.assertEqual(block.fn(None)[1], gr.update())
+                self.assertEqual(db.styles[choices[0][1]].prompt, "primary")
+
     def test_native_editor_refresh_is_chained_after_each_write(self):
         def save_style():
             pass
@@ -397,7 +433,7 @@ class AuthTests(unittest.TestCase):
 
     def assert_all_routes(self, client, expected):
         routes = [r for r in client.app.routes if getattr(r, "path", "").startswith(som.API_PREFIX)]
-        self.assertEqual(len(routes), 9)
+        self.assertEqual(len(routes), 12)
         with patch.object(som, "_style_path", side_effect=AssertionError("unauthorized side effect")):
             for route in routes:
                 method = next(iter(route.methods))

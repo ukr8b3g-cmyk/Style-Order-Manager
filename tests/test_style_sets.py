@@ -1,4 +1,6 @@
 """Named-set regressions using only the temporary host CSV."""
+import json
+import shutil
 import unittest
 from unittest.mock import patch
 
@@ -93,3 +95,83 @@ class StyleSetTests(unittest.TestCase):
         self.assertEqual(after["styles"], [])
         self.assertEqual(after["active_set"], after["sets"][1]["id"])
         self.assertEqual(self.change("switch", target="first").json()["styles"], fixture.STYLE)
+
+
+class PortableStyleSetTests(unittest.TestCase):
+    post = StyleSetTests.post
+    summary = StyleSetTests.summary
+    change = StyleSetTests.change
+    # Use the same HTTP fixture with a different extension directory per host.
+    def setUp(self):
+        fixture.StyleTests.setUp(self)
+        portable = patch.object(som, "PRESET_PATH", self.path.parent / "extension/presets/style-sets.json")
+        portable.start()
+        self.addCleanup(portable.stop)
+
+    def export(self):
+        response = self.client.get(som.API_PREFIX + "/export")
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_all_sets_export_import_and_full_restore(self):
+        original = self.summary()
+        self.change("rename", name="共通")
+        other = self.change("create", name="イラスト").json()["active_set"]
+        self.post("save", styles=[{"name": "猫", "prompt": "正\n文", "negative_prompt": "負"}],
+                  sets_revision=self.summary()["sets_revision"])
+        self.change("reorder", order=[other, original["active_set"]])
+        expected = self.export()
+        self.assertEqual(list(expected["sets"]), [other, original["active_set"]])
+        self.assertEqual(expected["sets"]["first"]["styles"], fixture.STYLE)
+        backup = self.post("backup").json()
+        self.assertTrue(backup["backup_file"].endswith(".json"))
+        self.assertEqual(json.loads((self.backups / backup["backup_file"]).read_text(encoding="utf8")), expected)
+
+        self.change("rename", name="別名")
+        changed = self.export()
+        restored = self.post("restore", backup_name=backup["backup_file"],
+                             sets_revision=self.summary()["sets_revision"])
+        self.assertEqual(restored.status_code, 200, restored.text)
+        self.assertEqual(self.export(), expected)
+        safety = self.backups / restored.json()["safety_backup_file"]
+        self.assertEqual(json.loads(safety.read_text(encoding="utf8")), changed)
+
+        result = self.post("import", bundle=changed, sets_revision=self.summary()["sets_revision"])
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(self.export(), changed)
+        invalid = self.post("import", bundle={"schema": 99}, sets_revision=self.summary()["sets_revision"])
+        self.assertEqual(invalid.status_code, 400, invalid.text)
+        self.assertEqual(self.export(), changed)
+
+    def test_copied_extension_restores_all_sets_and_backups_inside_extension(self):
+        self.change("create", name="Alternate")
+        self.post("save", styles=[{"name": "Active", "prompt": "from the selected set", "negative_prompt": ""}],
+                  sets_revision=self.summary()["sets_revision"])
+        expected = self.export()
+        native = self.path.parent / "different-host/styles.csv"
+        native.parent.mkdir()
+        som._write_styles(native, fixture.NEW)
+        copied = native.parent / "extension"
+        source = som.PRESET_PATH.parents[1]
+        shutil.copytree(source, copied)
+        fixture.shared.prompt_styles.default_path = str(native)
+        with patch.object(som, "PRESET_PATH", copied / "presets/style-sets.json"):
+            self.assertEqual(self.export(), expected)
+            self.assertEqual(som._read_styles(native), expected["sets"][expected["active"]]["styles"])
+            self.assertEqual(som._backup_dir(native), copied / "presets/backups")
+            backup = som._backup_files(som._backup_dir(native), native)[0]
+            self.assertEqual(json.loads(backup.read_text(encoding="utf8"))["sets"]["first"]["styles"], fixture.NEW)
+            with patch.object(som, "_open_folder") as open_folder:
+                response = self.post("open-folder", target="presets")
+                self.assertEqual(response.status_code, 200)
+                open_folder.assert_called_once_with(copied / "presets")
+
+    def test_legacy_presets_migrate_without_changing_original_csv(self):
+        before = self.path.read_bytes()
+        legacy = {"active": "first", "version": "old", "sets": {
+            "first": {"name": "Current"}, "other": {"name": "Other", "styles": fixture.NEW},
+        }}
+        som._store_json(som._legacy_catalog_path(self.path), legacy)
+        self.assertEqual(self.export()["sets"]["other"]["styles"], fixture.NEW)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(json.loads(som._legacy_catalog_path(self.path).read_text(encoding="utf8")), legacy)

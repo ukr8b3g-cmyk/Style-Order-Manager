@@ -10,6 +10,17 @@
 
     const I18N = {
         ja: {
+            exportPresets: "全セットをエクスポート",
+            importPresets: "全セットをインポート",
+            openFolder: "フォルダーを開く",
+            presetFolder: "プリセット保存先",
+            backupLocation: "バックアップ保存先",
+            saveBeforeExport: "未保存の編集を保存してからエクスポートしてください。",
+            exported: "全セットをファイルに書き出しました。",
+            importConfirm: "全セットを置き換えます。現在の保存済みセットはバックアップされます。続けますか？",
+            importDirty: "未保存の編集は破棄されます。",
+            imported: "全セットを読み込みました。",
+            portableError: "操作できませんでした: {message}",
             catalogWarning: " セット情報の確定処理を次回に再試行します。{message}",
             orderSets: "並べ替え", finishOrder: "完了", orderSaved: "セットの並び順を保存しました。",
             shiftLeft: "「{name}」を左へ", shiftRight: "「{name}」を右へ", newDestination: "＋ 新しいセット…",
@@ -56,7 +67,7 @@
             noBackups: "バックアップなし",
             restore: "リストア",
             backupCount: "{count}件",
-            backupNote: "「今すぐバックアップ」は保存済みの styles.csv をコピーします（未保存の編集は含みません）。標準保存先: styles_backups。リストア時は現在の styles.csv も安全用に退避します。",
+            backupNote: "保存済みの全セットをバックアップします。標準の保存先は拡張フォルダー内の presets/backups です。従来の CSV を復元すると、選択中のセットだけが置き換わります。",
             backupListError: "取得エラー",
             delete: "削除",
             dragTitle: "ドラッグして並べ替え",
@@ -65,6 +76,8 @@
             expand: "編集欄を開く",
             collapse: "編集欄を閉じる",
             copy: "コピー",
+            copyPrompts: "このスタイルのプロンプトをコピー",
+            noPrompts: "空欄",
             paste: "貼り付け",
             copied: "コピー済み",
             pasted: "貼付済み",
@@ -102,6 +115,17 @@
             newStyle: "新しいスタイル",
         },
         en: {
+            exportPresets: "Export all sets",
+            importPresets: "Import all sets",
+            openFolder: "Open folder",
+            presetFolder: "Preset folder",
+            backupLocation: "Backup folder",
+            saveBeforeExport: "Save your edits before exporting.",
+            exported: "Exported all style sets.",
+            importConfirm: "Replace all style sets? Your current saved sets will be backed up.",
+            importDirty: "Unsaved edits will be discarded.",
+            imported: "Imported all style sets.",
+            portableError: "Could not complete the action: {message}",
             catalogWarning: " Set metadata finalization will be retried on next access. {message}",
             orderSets: "Reorder", finishOrder: "Done", orderSaved: "Set order saved.",
             shiftLeft: "Move {name} left", shiftRight: "Move {name} right", newDestination: "+ New set…",
@@ -148,7 +172,7 @@
             noBackups: "No backups",
             restore: "Restore",
             backupCount: "{count} files",
-            backupNote: "Back up now copies the saved styles.csv (unsaved edits are not included). Default: styles_backups. During restore, the current styles.csv is also saved as a safety backup.",
+            backupNote: "Backups include all saved sets. The default folder is presets/backups inside the extension. Restoring an older CSV replaces only the active set.",
             backupListError: "Could not load",
             delete: "Delete",
             dragTitle: "Drag to reorder",
@@ -157,6 +181,8 @@
             expand: "Open editor",
             collapse: "Close editor",
             copy: "Copy",
+            copyPrompts: "Copy prompts from this style",
+            noPrompts: "Empty",
             paste: "Paste",
             copied: "Copied",
             pasted: "Pasted",
@@ -308,6 +334,11 @@
         root.querySelector("#style-editor-backups-refresh").textContent = t("refreshBackups");
         root.querySelector("#style-editor-restore").textContent = t("restore");
         root.querySelector("#style-editor-backup-note").textContent = t("backupNote");
+        for (const [id, label] of Object.entries({
+            "export-presets": "exportPresets", "import-presets": "importPresets",
+            "open-presets": "openFolder", "open-backups": "openFolder",
+            "presets-label": "presetFolder", "backups-label": "backupLocation",
+        })) root.querySelector("#style-editor-" + id).textContent = t(label);
         root.querySelector("#style-editor-language").value = state.language;
         const backupSelect = root.querySelector("#style-editor-backup-select");
         if (!state.backups.length && backupSelect.options.length) backupSelect.options[0].textContent = t("noBackups");
@@ -341,7 +372,8 @@
         state.busy = busy;
         if (busy) state.draggingId = null;
         root.setAttribute("aria-busy", String(busy));
-        ["#style-editor-add", "#style-editor-reload", "#style-editor-save"].forEach((selector) => {
+        ["#style-editor-add", "#style-editor-reload", "#style-editor-save", "#style-editor-export-presets",
+            "#style-editor-import-presets", "#style-editor-open-presets", "#style-editor-open-backups"].forEach((selector) => {
             const button = root.querySelector(selector);
             if (button) button.disabled = busy || (selector === "#style-editor-save" && !state.dirty);
         });
@@ -396,7 +428,10 @@
                         <button type="button" class="style-editor-edit-name" data-action="edit-name" title="${escapeHtml(t("editStyleName"))}" aria-label="${escapeHtml(t("editStyleName"))}">✎</button>
                         <input type="text" class="style-editor-name" data-field="name" aria-label="${escapeHtml(t("styleName"))}" placeholder="${escapeHtml(t("styleName"))}" value="${escapeHtml(style.name)}" autocomplete="off">
                         <button type="button" class="style-editor-card-save primary" data-action="save" title="${escapeHtml(t("saveAllStyles"))}">${escapeHtml(t("save"))}</button>
-                        <button type="button" class="style-editor-delete" data-action="delete">${escapeHtml(t("delete"))}</button>
+                        <div class="style-editor-card-actions">
+                            <button type="button" class="style-editor-copy" data-action="copy" title="${escapeHtml(t("copyPrompts"))}" aria-label="${escapeHtml(t("copyPrompts"))}">${escapeHtml(t("copy"))}</button>
+                            <button type="button" class="style-editor-delete" data-action="delete">${escapeHtml(t("delete"))}</button>
+                        </div>
                     </div>
                     <div class="style-editor-fields">
                         ${expanded && state.sets.length ? cardTransferMarkup(style) : ""}
@@ -487,6 +522,7 @@
         state.backups = [];
         state.backupsInputFolder = null;
         state.backupsFolder = null;
+        root.querySelector("#style-editor-backup-path").textContent = "";
         state.backupsLoading = false;
         root.querySelector("#style-editor-backup-select").innerHTML = `<option value="">${escapeHtml(t("noBackups"))}</option>`;
         root.querySelector("#style-editor-backup-summary").textContent = "";
@@ -511,6 +547,7 @@
             state.backups = data.backups || [];
             state.backupsInputFolder = folder;
             state.backupsFolder = data.folder;
+            root.querySelector("#style-editor-backup-path").textContent = data.folder;
             select.innerHTML = state.backups.length
                 ? state.backups.map((backup) => {
                     const locale = state.language === "ja" ? "ja-JP" : "en-US";
@@ -582,7 +619,7 @@
                 body: JSON.stringify({ backup_folder: backupFolder, backup_count: backupCount }),
             });
             await loadBackups();
-            showCommittedStatus(t("backupCreated", { file: data.backup_file }), data);
+            showCommittedStatus(t("backupCreated", { file: data.backup_file }) + (data.backup_folder ? " · " + data.backup_folder : ""), data);
         } catch (error) {
             setStatus(t("backupCreateError", { message: error.message }), "error");
         } finally {
@@ -612,12 +649,7 @@
                 method: "POST",
                 body: JSON.stringify({ backup_folder: folder, backup_name: backupName, backup_count: count, revision: state.revision, sets_revision: state.setsRevision }),
             });
-            state.selected.clear();
-            state.styles = (data.styles || []).map(makeStyle);
-            state.revision = data.revision;
-            state.expanded.clear();
-            state.dirty = false;
-            render();
+            applyRestoredSets(data);
             await loadBackups();
             const refreshed = data.restart_required ? 0 : refreshForgeStyleControls();
             const message = data.safety_backup_file ? t("restored", { file: data.safety_backup_file }) : t("restoredMissing");
@@ -630,6 +662,74 @@
         }
     }
 
+    function applyRestoredSets(data) {
+        if (data.sets) readSets(data);
+        state.selected.clear();
+        state.styles = (data.styles || []).map(makeStyle);
+        state.revision = data.revision;
+        state.expanded.clear();
+        state.dirty = false;
+        render();
+    }
+
+    async function exportPresets() {
+        if (state.busy) return;
+        if (state.dirty) {
+            setStatus(t("saveBeforeExport"), "warning");
+            return;
+        }
+        setBusy(true);
+        try {
+            const data = await request("/export");
+            const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = "style-sets.json";
+            document.body.append(link);
+            link.click();
+            link.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            setStatus(t("exported"), "success");
+        } catch (error) {
+            setStatus(t("portableError", { message: error.message }), "error");
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function importPresets(file) {
+        if (state.busy || !file) return;
+        const confirmation = t("importConfirm") + (state.dirty ? "\n" + t("importDirty") : "");
+        if (!window.confirm(confirmation)) return;
+        setBusy(true);
+        try {
+            const bundle = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+            const data = await request("/import", { method: "POST", body: JSON.stringify({
+                bundle, revision: state.revision, sets_revision: state.setsRevision, backup_folder: currentBackupFolder(),
+            }) });
+            applyRestoredSets(data);
+            await loadBackups();
+            const refreshed = data.restart_required ? 0 : refreshForgeStyleControls();
+            const backup = data.safety_backup_file ? t("backupMessage", { file: data.safety_backup_file }) : "";
+            showCommittedStatus(t("imported") + backup + t(data.restart_required ? "restartNeeded" : refreshed ? "stylesRefreshed" : "stylesRefreshManual"), data);
+        } catch (error) {
+            setStatus(t("portableError", { message: error.message }), "error");
+        } finally {
+            setBusy(false);
+        }
+    }
+
+    async function openFolder(target) {
+        if (state.busy) return;
+        try {
+            await request("/open-folder", { method: "POST", body: JSON.stringify({
+                target, backup_folder: currentBackupFolder(),
+            }) });
+        } catch (error) {
+            setStatus(t("portableError", { message: error.message }), "error");
+        }
+    }
+
     async function reloadStyles(force = false) {
         if (state.busy) return;
         if (state.dirty && !force && !window.confirm(t("reloadConfirm"))) return;
@@ -637,6 +737,7 @@
         setStatus(t("statusLoading"), "working");
         try {
             const data = await request("/reload", { method: "POST" });
+            root.querySelector("#style-editor-presets-path").textContent = data.presets_folder || "";
             readSets(data);
             state.selected.clear();
             state.styles = (data.styles || []).map(makeStyle);
@@ -815,9 +916,16 @@
         }, 1000);
     }
 
-    async function copyStyleField(style, field, button) {
+    async function copyStylePrompts(style, field, button) {
+        const text = field ? style[field] : [style.prompt, style.negative_prompt]
+            .filter(prompt => prompt.trim())
+            .join("\n");
+        if (!field && !text) {
+            flashClipboardButton(button, t("noPrompts"));
+            return;
+        }
         try {
-            await navigator.clipboard.writeText(style[field] || "");
+            await navigator.clipboard.writeText(text);
             flashClipboardButton(button, t("copied"));
         } catch (error) {
             setStatus(t("clipboardWriteError", { message: error.message }), "error");
@@ -1198,6 +1306,16 @@
         root.querySelector("#style-editor-add").addEventListener("click", addStyle);
         root.querySelector("#style-editor-reload").addEventListener("click", () => reloadStyles(false));
         root.querySelector("#style-editor-save").addEventListener("click", saveStyles);
+        const presetFile = root.querySelector("#style-editor-presets-file");
+        root.querySelector("#style-editor-export-presets").addEventListener("click", exportPresets);
+        root.querySelector("#style-editor-import-presets").addEventListener("click", () => presetFile.click());
+        presetFile.addEventListener("change", () => {
+            const file = presetFile.files[0];
+            presetFile.value = "";
+            importPresets(file);
+        });
+        root.querySelector("#style-editor-open-presets").addEventListener("click", () => openFolder("presets"));
+        root.querySelector("#style-editor-open-backups").addEventListener("click", () => openFolder("backups"));
         root.querySelector("#style-editor-language").addEventListener("change", (event) => {
             state.language = event.target.value === "ja" ? "ja" : "en";
             localStorage.setItem(LANGUAGE_STORAGE_KEY, state.language);
@@ -1302,9 +1420,10 @@
                 return;
             }
             const field = actionButton.dataset.clipboardField;
-            if (!field || !["prompt", "negative_prompt"].includes(field)) return;
-            if (action === "copy") await copyStyleField(style, field, actionButton);
-            else if (action === "paste") await pasteStyleField(style, field, card, actionButton);
+            if (action === "copy") await copyStylePrompts(style, field, actionButton);
+            else if (action === "paste" && ["prompt", "negative_prompt"].includes(field)) {
+                await pasteStyleField(style, field, card, actionButton);
+            }
         });
 
         list.addEventListener("dragstart", (event) => {
@@ -1377,6 +1496,13 @@
             </div>
             <div id="style-editor-status" class="style-editor-status"></div>
             <p id="style-editor-help" class="style-editor-help"></p>
+            <div class="style-editor-toolbar style-set-bar">
+                <button id="style-editor-export-presets" type="button"></button>
+                <button id="style-editor-import-presets" type="button"></button>
+                <input id="style-editor-presets-file" type="file" accept=".json,application/json" hidden>
+                <button id="style-editor-open-presets" type="button"></button>
+                <span class="style-editor-location"><span id="style-editor-presets-label"></span> <code id="style-editor-presets-path"></code></span>
+            </div>
             <details class="style-editor-settings">
                 <summary id="style-editor-settings-title"></summary>
                 <div class="style-editor-settings-body">
@@ -1388,7 +1514,9 @@
                         <input id="style-editor-backup-folder" class="style-editor-backup-folder" type="text" value="styles_backups" spellcheck="false">
                         <button id="style-editor-browse-backup" type="button"></button>
                         <button id="style-editor-reset-backup" type="button"></button>
+                        <button id="style-editor-open-backups" type="button"></button>
                     </div>
+                    <p class="style-editor-location"><span id="style-editor-backups-label"></span> <code id="style-editor-backup-path"></code></p>
                     <div class="style-editor-restore-row">
                         <button id="style-editor-backups-refresh" type="button"></button>
                         <select id="style-editor-backup-select" class="style-editor-backup-select"><option value=""></option></select>

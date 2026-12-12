@@ -77,7 +77,7 @@ Restart the WebUI after installation.
 1. Open the **Style Order Manager** tab.
 2. Use the **Style sets** bar to create, rename, reorder, or switch sets. Your existing CSV starts in **Set 1**.
 3. Drag the `☷` handle to reorder styles. Expand a card to edit prompts or to move or copy the style to another set. Use the pencil beside the name to edit it in the header.
-4. Press **Save** to store the current set's order and edits. The current set is stored in `styles.csv`; other sets and their order are stored in `styles.csv.sets.json` alongside it.
+4. Press **Save** to store the current set's order and edits. All sets are saved in `presets/style-sets.json` inside the extension. The active set is synchronized with the host’s `styles.csv`.
 5. In Forge Neo, use **Style set** above the txt2img or img2img Styles list to filter available styles. **All** shows every set, and previously selected styles remain selected when you change the filter.
 
 The CSV header is preserved as `name,prompt,negative_prompt`.
@@ -98,21 +98,19 @@ Press the **pencil button** in the WebUI prompt controls to open the prompt/styl
 
 ![Open the prompt editor from the pencil button](docs/images/prompt-editor.png)
 
+## Move all style sets
+
+Save your edits, then select **Export all sets** on the Style Order Manager tab. In the destination WebUI, select **Import all sets** and choose the JSON file. Import replaces all saved sets and creates a full backup of the destination first.
+
+For a folder move, stop both WebUIs and copy `extensions/Style-Order-Manager` including its `presets` folder. The destination loads all saved sets, their order, and the active set. Its previous styles are backed up before the copied presets are applied. Existing `styles.csv.sets.json` data is read on first use.
+
 ## Backup and restore
 
-Automatic backups are enabled by default and retain 10 files. **Back up now** immediately copies the saved `styles.csv`; unsaved editor changes are not included. The standard relative path is:
+**Back up now** and automatic backups save all saved sets, their names and order, the active set, and all positive and negative prompts. The default location is `extensions/Style-Order-Manager/presets/backups`. Backup settings shows the full path and provides **Open folder** to open it on the WebUI computer.
 
-```text
-styles_backups
-```
+Select a JSON backup and choose **Restore** to recover the full collection. You can also import the backup JSON on another host. To restore an older CSV backup, select its original folder with **Browse**. A CSV restore updates the active set.
 
-This folder is created next to `styles.csv`. If `styles.csv` is in the WebUI root, the resolved path is `<webui-directory>\styles_backups`. Each backup covers the current `styles.csv` only. Other sets are stored separately in `styles.csv.sets.json`.
-
-Before a restore, the current `styles.csv` is saved as a safety backup. Restore validates a temporary file beside the CSV and then atomically replaces the destination. A copy or replacement failure leaves the original CSV intact and keeps any completed safety backup. If the CSV is missing, reload the list and restore a valid backup; no pre-restore copy is needed.
-
-Retention counts only the extension's exact reserved filename formats: `<stem>_YYYYMMDD_HHMMSS_fff.csv`, optionally ending in `_manual` or `_pre_restore` before `.csv`. Existing three-digit millisecond names remain supported; new backups use six-digit microseconds and an exclusive create, avoiding name collisions. Files such as `styles_custom.csv`, invalid dates, and symbolic links are excluded from list, restore, and cleanup. Historical files have no ownership metadata, so do not name unrelated files with these reserved formats; prefer a dedicated backup folder.
-
-Ordering uses the creation timestamp in the name, rather than the copied CSV's mtime. New names advance beyond the latest recognized backup even if the clock moves backwards. Cleanup explicitly retains the new backup, or the pre-restore safety copy, including when the retention count is one. After a failed restore, safety copies may temporarily exceed the retention count; they are kept for recovery.
+Automatic backups are enabled by default and retain ten files. Restore first saves a safety copy. Retention uses the timestamp in the backup name and protects the newest backup or safety copy. Saved sets and backups in `presets/` are ignored by Git.
 
 ### Authentication and subpaths
 

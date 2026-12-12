@@ -8,6 +8,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import shutil
 import tempfile
 import threading
@@ -31,6 +33,8 @@ TAB_ID = "style_order_manager"
 API_PREFIX = "/style-order-manager/v1"
 CSV_FIELDS = ("name", "prompt", "negative_prompt")
 BACKUP_FOLDER_NAME = "styles_backups"
+PRESET_PATH = Path(__file__).resolve().parents[1] / "presets" / "style-sets.json"
+BUNDLE_FORMAT = "Style Order Manager"
 SAVE_LOCK = threading.Lock()
 # Gradio 3's multiselect uses the displayed string as its submitted value.
 _PLAIN_STYLE_CHOICES = gr.__version__.split(".")[0] == "3"
@@ -52,7 +56,7 @@ def _style_path() -> Path:
 
 
 def _backup_dir(style_path: Path) -> Path:
-    return style_path.parent / BACKUP_FOLDER_NAME
+    return PRESET_PATH.parent / "backups" if PRESET_PATH else style_path.parent / BACKUP_FOLDER_NAME
 
 
 def _resolve_backup_dir(style_path: Path, configured: str | None = None) -> Path:
@@ -185,15 +189,20 @@ def _normalise_styles(raw_styles) -> list[dict[str, str]]:
     return styles
 
 
-def _catalog_path(path):
+def _legacy_catalog_path(path):
     return path.with_name(path.name + ".sets.json")
 
 
+def _catalog_path(path):
+    return PRESET_PATH or _legacy_catalog_path(path)
+
+
 def _store_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=".style-sets-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False)
+            json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(name, path)
@@ -201,22 +210,124 @@ def _store_json(path, value):
         Path(name).unlink(missing_ok=True)
 
 
-def _catalog(path):
-    catalog_path = _catalog_path(path)
-    try:
-        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {"active": "first", "version": None, "sets": {"first": {"name": None}}}
-    # A crash between CSV replacement and catalog commit is resolved on the next access.
-    if "pending" in catalog:
-        pending = catalog.pop("pending")
-        revision = _revision(path)
-        if revision == pending["after"]:
-            catalog = pending["catalog"]
-        elif revision != pending["before"]:
-            raise ValueError(f"CSV changed during interrupted set switch. Preserve both files for recovery: {catalog_path}")
-        _store_json(catalog_path, catalog)
+def _empty_catalog():
+    return {"active": "first", "version": None, "sets": {"first": {"name": None}}}
+
+
+def _recover_catalog(path, catalog_path, catalog):
+    if "pending" not in catalog:
+        return catalog
+    pending = catalog.pop("pending")
+    revision = _revision(path)
+    if revision == pending["after"]:
+        catalog = pending["catalog"]
+    elif revision != pending["before"]:
+        raise ValueError(f"CSV changed during interrupted set switch. Preserve both files for recovery: {catalog_path}")
+    _store_json(catalog_path, catalog)
     return catalog
+
+
+def _legacy_catalog(path):
+    legacy = _legacy_catalog_path(path)
+    try:
+        catalog = json.loads(legacy.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return _empty_catalog()
+    return _recover_catalog(path, legacy, catalog)
+
+
+def _host_key(path):
+    return hashlib.sha256(os.path.normcase(str(path.resolve())).encode()).hexdigest()
+
+
+def _bundle(catalog, rows):
+    return {"format": BUNDLE_FORMAT, "schema": 1, "active": catalog["active"], "sets": {
+        key: {"name": item["name"], "styles": rows if key == catalog["active"] else item["styles"]}
+        for key, item in catalog["sets"].items()
+    }}
+
+
+def _decode_bundle(bundle):
+    if (not isinstance(bundle, dict) or bundle.get("format") != BUNDLE_FORMAT
+            or bundle.get("schema") != 1 or not isinstance(bundle.get("sets"), dict)):
+        raise ValueError("Invalid Style Order Manager preset file")
+    sets = {}
+    active = bundle.get("active")
+    if not isinstance(active, str) or active not in bundle["sets"]:
+        raise ValueError("Invalid active style set")
+    for key, item in bundle["sets"].items():
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", key) or key in ("all", "active"):
+            raise ValueError("Invalid style set ID")
+        if not isinstance(item, dict) or "name" not in item or not isinstance(item.get("styles"), list):
+            raise ValueError("Invalid style set")
+        label = item["name"]
+        if label is not None and (not isinstance(label, str) or not label.strip() or "\x00" in label):
+            raise ValueError("Invalid style set name")
+        rows = item["styles"]
+        for row in rows:
+            # Accept legacy duplicate names so a full backup round-trips every row.
+            if (not isinstance(row, dict) or set(row) != set(CSV_FIELDS)
+                    or any(not isinstance(value, str) or "\x00" in value for value in row.values())):
+                raise ValueError("Invalid style row")
+        sets[key] = {"name": label, "styles": rows}
+    return {"active": active, "version": None, "sets": sets}, sets[active].pop("styles")
+
+
+def _set_portable_rows(path, catalog, rows, revision):
+    if PRESET_PATH:
+        catalog.update(format=BUNDLE_FORMAT, schema=1, host=_host_key(path), csv_revision=revision)
+        catalog["sets"][catalog["active"]]["styles"] = rows
+
+
+def _catalog(path):
+    if PRESET_PATH is None:
+        return _legacy_catalog(path)
+    try:
+        catalog = json.loads(PRESET_PATH.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        catalog = _legacy_catalog(path)
+        snapshot = _styles_snapshot(path)
+        _set_portable_rows(path, catalog, snapshot["styles"], snapshot["revision"])
+        _store_json(PRESET_PATH, catalog)
+        return catalog
+
+    host = _host_key(path)
+    if not isinstance(catalog, dict):
+        raise ValueError("Invalid portable style sets")
+    pending = catalog.get("pending")
+    if catalog.get("host") == host or (pending and pending["catalog"].get("host") == host):
+        catalog = _recover_catalog(path, PRESET_PATH, catalog)
+    if catalog.get("host") != host:
+        # A copied folder brings all sets, including the previously active CSV rows.
+        imported, rows = _decode_bundle(catalog)
+        snapshot = _styles_snapshot(path)
+        if not snapshot.get("missing_file"):
+            _create_backup(path, _backup_dir(path), "pre_restore", _legacy_catalog(path))
+        _commit_set_change(path, catalog, imported, snapshot, rows, {"backup_enabled": False})
+        if shared.prompt_styles is not None:
+            shared.prompt_styles.reload()
+        return imported
+    snapshot = _styles_snapshot(path)
+    if catalog.get("csv_revision") != snapshot["revision"]:
+        if snapshot.get("missing_file"):
+            # Recover the native mirror from the last saved portable data.
+            rows = catalog["sets"][catalog["active"]]["styles"]
+            _commit_set_change(path, copy.deepcopy(catalog), catalog, snapshot, rows, {"backup_enabled": False})
+            if shared.prompt_styles is not None:
+                shared.prompt_styles.reload()
+        else:
+            _set_portable_rows(path, catalog, snapshot["styles"], snapshot["revision"])
+            _store_json(PRESET_PATH, catalog)
+    return catalog
+
+
+def _sync_portable_warning(path):
+    if PRESET_PATH:
+        try:
+            _catalog(path)
+        except (OSError, ValueError) as error:
+            return str(error)
+    return None
 
 
 def _check_catalog(catalog, payload):
@@ -234,7 +345,8 @@ def _set_summary(catalog):
 def _commit_set_change(path, original, catalog, snapshot, rows, payload):
     catalog["version"] = uuid4().hex
     catalog_path = _catalog_path(path)
-    if rows == snapshot["styles"]:
+    if rows == snapshot["styles"] and not (PRESET_PATH and snapshot.get("missing_file")):
+        _set_portable_rows(path, catalog, rows, snapshot["revision"])
         _check_revision(path, snapshot["revision"])
         _store_json(catalog_path, catalog)
         return snapshot["revision"], None, None
@@ -247,8 +359,9 @@ def _commit_set_change(path, original, catalog, snapshot, rows, payload):
     with tempfile.TemporaryDirectory(dir=path.parent, prefix=".style-sets-") as directory:
         staged = Path(directory) / "styles.csv"
         revision = _write_styles(staged, rows)
+        _set_portable_rows(path, catalog, rows, revision)
         if path.is_file() and payload.get("backup_enabled", True):
-            backup = _create_backup(path, folder)
+            backup = _create_backup(path, folder, catalog=original)
         _check_revision(path, snapshot["revision"])
         pending = {"before": snapshot["revision"], "after": revision, "catalog": catalog}
         _store_json(catalog_path, {**original, "pending": pending})
@@ -365,6 +478,7 @@ def _backup_created(style_path: Path, name: str) -> datetime | None:
         re.escape(style_path.stem) + r"_(\d{8}_\d{6}_(?:\d{3}|\d{6}))(?:_(manual|pre_restore))?\.csv",
         name,
     )
+    match = match or re.fullmatch(r"style-sets_(\d{8}_\d{6}_\d{6})(?:_(manual|pre_restore))?\.json", name)
     if match:
         try:
             return datetime.strptime(match[1], "%Y%m%d_%H%M%S_%f")
@@ -403,23 +517,31 @@ def _cleanup_backups_warning(backup_dir: Path, style_path: Path, keep_count: int
         return str(error) or type(error).__name__
     return None
 
-def _create_backup(style_path: Path, backup_dir: Path, kind: str = "") -> Path:
+def _create_backup(style_path: Path, backup_dir: Path, kind: str = "", catalog=None) -> Path:
     backup_dir.mkdir(parents=True, exist_ok=True)
     backups = _backup_files(backup_dir, style_path)
     created = datetime.now()
     if backups:
         created = max(created, _backup_created(style_path, backups[0].name) + timedelta(microseconds=1))
     suffix = f"_{kind}" if kind else ""
+    full = PRESET_PATH is not None and catalog is not None
+    content = json.dumps(_bundle(catalog, _styles_snapshot(style_path)["styles"]),
+                         ensure_ascii=False, indent=2).encode("utf-8") if full else None
+    stem, extension = ("style-sets", "json") if full else (style_path.stem, "csv")
     while True:
-        path = backup_dir / f"{style_path.stem}_{created:%Y%m%d_%H%M%S_%f}{suffix}.csv"
+        path = backup_dir / f"{stem}_{created:%Y%m%d_%H%M%S_%f}{suffix}.{extension}"
         try:
             output = path.open("xb")
             break
         except FileExistsError:
             created += timedelta(microseconds=1)
     try:
-        with output, style_path.open("rb") as source:
-            shutil.copyfileobj(source, output)
+        with output:
+            if content is not None:
+                output.write(content)
+            else:
+                with style_path.open("rb") as source:
+                    shutil.copyfileobj(source, output)
             output.flush()
             os.fsync(output.fileno())
     except BaseException:
@@ -655,7 +777,12 @@ def _generation_component(component, **kwargs):
     for tab in ("txt2img", "img2img"):
         if elem_id == f"{tab}_styles":
             with SAVE_LOCK:
-                choices = _all_generation_choices(shared.prompt_styles, _catalog(_style_path()))
+                try:
+                    catalog = _catalog(_style_path())
+                except (OSError, ValueError) as error:
+                    print(f"Style Order Manager: {error}")
+                    return
+                choices = _all_generation_choices(shared.prompt_styles, catalog)
             component.choices = [label for label, _ in choices] if _PLAIN_STYLE_CHOICES else choices
             _generation_dropdowns[tab] = component, choices
         elif elem_id == f"{tab}_styles_edit_select" and tab in _generation_dropdowns:
@@ -679,6 +806,35 @@ def _generation_component(component, **kwargs):
             refresh.then(fn=None, **{argument: notify})
         elif elem_id in (f"{tab}_edit_style_save", f"{tab}_edit_style_delete"):
             _native_edit_completion(component, tab)
+
+
+def _bind_generation_style_paste(demo):
+    if demo is None or _PLAIN_STYLE_CHOICES or getattr(demo, "_som_generation_style_paste_bound", False):
+        return
+
+    def bind(paste, index):
+        @wraps(paste)
+        def restore(*args, **kwargs):
+            result = paste(*args, **kwargs)
+            update = result[index]
+            if isinstance(update, dict) and isinstance(update.get("value"), list):
+                # Forge extracts CSV names, but the generation dropdown uses set keys.
+                with SAVE_LOCK:
+                    keys = getattr(shared.prompt_styles.styles, "active_values", {})
+                    result[index] = {**update, "value": [keys.get(name, name) for name in update["value"]]}
+            return result
+
+        return restore
+
+    for block in demo.fns.values():
+        paste = inspect.unwrap(block.fn)
+        if not getattr(paste, "__qualname__", "").endswith("connect_paste.<locals>.paste_func"):
+            continue
+        for index, output in enumerate(block.outputs):
+            if getattr(output, "elem_id", None) in {"txt2img_styles", "img2img_styles"}:
+                block.fn = bind(block.fn, index)
+                break
+    demo._som_generation_style_paste_bound = True
 
 
 def _bind_plain_generation_keys(demo):
@@ -749,9 +905,75 @@ def _host_auth_dependencies(demo: gr.Blocks | None, app: FastAPI) -> list:
     raise RuntimeError("Style Order Manager: host API authentication contract unavailable; API disabled")
 
 
+def _apply_bundle(path, original, bundle, backup_dir, expected_revision):
+    catalog, rows = _decode_bundle(bundle)
+    snapshot = _styles_snapshot(path)
+    if snapshot["revision"] != expected_revision:
+        raise RevisionConflict("styles.csv changed. Reload before continuing.")
+    backup = _create_backup(path, backup_dir, "pre_restore", original) if not snapshot.get("missing_file") else None
+    revision, _, warning = _commit_set_change(path, original, catalog, snapshot, rows, {"backup_enabled": False})
+    reload_warning = _reload_host_styles()
+    return {**_set_summary(catalog), "styles": rows, "revision": revision, "file": path.name,
+            "safety_backup_file": backup.name if backup else None, "catalog_warning": warning,
+            "restart_required": bool(reload_warning), "reload_warning": reload_warning}
+
+
+def _open_folder(folder):
+    if not folder.is_dir():
+        raise FileNotFoundError(f"Folder does not exist: {folder}")
+    if os.name == "nt":
+        os.startfile(str(folder), "open")
+    else:
+        command = "open" if sys.platform == "darwin" else "xdg-open"
+        subprocess.Popen([command, str(folder)])
+
+
 def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
     router = APIRouter(prefix=API_PREFIX, dependencies=_host_auth_dependencies(demo, app))
+    _bind_generation_style_paste(demo)
     _bind_plain_generation_keys(demo)
+
+    @router.get("/export")
+    async def export_presets():
+        try:
+            with SAVE_LOCK:
+                path = _style_path()
+                catalog = _catalog(path)
+                return _bundle(catalog, _styles_snapshot(path)["styles"])
+        except (OSError, ValueError) as error:
+            return _error(str(error), 500)
+
+    @router.post("/import")
+    async def import_presets(payload: dict = Body(...)):
+        path = _style_path()
+        try:
+            with SAVE_LOCK:
+                original = _catalog(path)
+                _check_catalog(original, payload)
+                _check_revision(path, payload.get("revision"))
+                folder = _resolve_backup_dir(path, payload.get("backup_folder"))
+                return _apply_bundle(path, original, payload.get("bundle"), folder, payload.get("revision"))
+        except RevisionConflict as error:
+            return _error(str(error), 409)
+        except (TypeError, ValueError) as error:
+            return _error(str(error), 400)
+        except OSError as error:
+            return _error(str(error), 500)
+
+    @router.post("/open-folder")
+    async def open_folder(payload: dict = Body(...)):
+        try:
+            if payload.get("target") == "presets" and PRESET_PATH:
+                folder = PRESET_PATH.parent
+            elif payload.get("target") == "backups":
+                folder = _resolve_backup_dir(_style_path(), payload.get("backup_folder"))
+            else:
+                raise ValueError("Invalid folder target")
+            folder = folder.resolve()
+            await run_in_threadpool(_open_folder, folder)
+            return {"folder": str(folder)}
+        except (OSError, TypeError, ValueError) as error:
+            return _error(str(error), 400)
 
     @router.post("/next-name")
     async def next_name(payload: dict = Body(...)):
@@ -806,7 +1028,8 @@ def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
         except (OSError, ValueError) as error:
             return _error(str(error), 500)
 
-        return {**snapshot, "file": style_path.name}
+        return {**snapshot, "file": style_path.name,
+                "presets_folder": str(PRESET_PATH.parent) if PRESET_PATH else None}
 
     @router.post("/select-backup-folder")
     async def select_backup_folder():
@@ -837,7 +1060,7 @@ def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
     async def create_backup(payload: dict = Body(...)):
         style_path = _style_path()
         try:
-            backup_dir = _resolve_backup_dir(style_path, payload.get("backup_folder"))
+            backup_dir = _resolve_backup_dir(style_path, payload.get("backup_folder")).resolve()
             backup_count = int(payload.get("backup_count", 10))
             if not 1 <= backup_count <= 100:
                 raise ValueError("backup_count must be between 1 and 100")
@@ -849,7 +1072,7 @@ def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
 
         try:
             with SAVE_LOCK:
-                backup_path = _create_backup(style_path, backup_dir, "manual")
+                backup_path = _create_backup(style_path, backup_dir, "manual", _catalog(style_path))
                 cleanup_warning = _cleanup_backups_warning(backup_dir, style_path, backup_count, backup_path)
         except OSError as error:
             return _error(f"Could not back up styles.csv: {error}", 500)
@@ -874,15 +1097,26 @@ def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
         safety_backup_name = None
         try:
             with SAVE_LOCK:
-                _check_catalog(_catalog(style_path), payload)
+                original = _catalog(style_path)
+                _check_catalog(original, payload)
                 _check_revision(style_path, payload.get("revision"))
                 backup_path = _selected_backup_path(backup_dir, style_path, payload.get("backup_name"))
+                if backup_path.suffix == ".json":
+                    bundle = json.loads(backup_path.read_text(encoding="utf-8-sig"))
+                    result = _apply_bundle(style_path, original, bundle, backup_dir, payload.get("revision"))
+                    safety = result["safety_backup_file"]
+                    cleanup_warning = _cleanup_backups_warning(
+                        backup_dir, style_path, backup_count, backup_dir / safety if safety else backup_path
+                    )
+                    return {**result, "restored_file": backup_path.name, "folder": str(backup_dir),
+                            "cleanup_warning": cleanup_warning}
                 _normalise_styles(_read_styles(backup_path))
                 safety_backup_path = None
                 if style_path.is_file():
-                    safety_backup_path = _create_backup(style_path, backup_dir, "pre_restore")
+                    safety_backup_path = _create_backup(style_path, backup_dir, "pre_restore", original)
                     safety_backup_name = safety_backup_path.name
                 restored_styles, revision = _restore_atomic(backup_path, style_path, payload.get("revision"))
+                catalog_warning = _sync_portable_warning(style_path)
                 # Retention runs only after replacement. Failed restores keep the safety copy.
                 cleanup_warning = _cleanup_backups_warning(backup_dir, style_path, backup_count, safety_backup_path or backup_path)
                 reload_warning = _reload_host_styles()
@@ -898,6 +1132,7 @@ def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
             "restored_file": backup_path.name,
             "safety_backup_file": safety_backup_name,
             "folder": str(backup_dir),
+            "catalog_warning": catalog_warning,
             "restart_required": bool(reload_warning),
             "reload_warning": reload_warning,
             "cleanup_warning": cleanup_warning,
@@ -923,13 +1158,15 @@ def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
         cleanup_warning = None
         try:
             with SAVE_LOCK:
-                _check_catalog(_catalog(style_path), payload)
+                catalog = _catalog(style_path)
+                _check_catalog(catalog, payload)
                 _check_revision(style_path, payload.get("revision"))
                 if backup_enabled:
-                    backup_path = _create_backup(style_path, backup_dir)
+                    backup_path = _create_backup(style_path, backup_dir, catalog=catalog)
                     backup_name = backup_path.name
 
                 revision = _write_styles(style_path, styles, payload.get("revision"))
+                catalog_warning = _sync_portable_warning(style_path)
                 if backup_enabled:
                     cleanup_warning = _cleanup_backups_warning(backup_dir, style_path, backup_count, backup_path)
                 reload_warning = _reload_host_styles()
@@ -943,6 +1180,7 @@ def api_style_editor(demo: gr.Blocks | None, app: FastAPI):
             "revision": revision,
             "file": style_path.name,
             "backup_file": backup_name,
+            "catalog_warning": catalog_warning,
             "backup_folder": str(backup_dir),
             "restart_required": bool(reload_warning),
             "reload_warning": reload_warning,
