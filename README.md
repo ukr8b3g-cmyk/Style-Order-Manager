@@ -10,6 +10,11 @@ Style Order Manager was created around one simple idea: keep each style on a com
 
 It was also created because a large `styles.csv` becomes difficult to understand and maintain when edited directly in a text editor. This focused UI keeps the order and contents easy to scan without becoming a feature-heavy editor.
 
+## v1.1.2 — reForge startup compatibility
+
+- Reuse the host login check on Gradio 6, including nested FastAPI routes. Forge Neo authentication remains supported.
+- Includes portable style sets and full backups previously merged into main.
+
 ## v1.1.1 — Generation style dropdown hotfix
 
 - The reForge generation dropdown now displays style names and distinguishes duplicates by set. Each selection applies its own positive and negative prompts.

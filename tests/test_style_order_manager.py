@@ -43,6 +43,7 @@ def gradio_host(auth=None):
     with gr.Blocks(analytics_enabled=False) as demo:
         gr.HTML("isolated test")
     demo.auth = auth
+    demo.auth_message = None
     return demo, App.create_app(demo)
 
 
@@ -432,7 +433,11 @@ class AuthTests(unittest.TestCase):
         shared.cmd_opts.api_auth = None
 
     def assert_all_routes(self, client, expected):
-        routes = [r for r in client.app.routes if getattr(r, "path", "").startswith(som.API_PREFIX)]
+        from fastapi import routing
+
+        iter_routes = getattr(routing, "iter_route_contexts", None)
+        all_routes = iter_routes(client.app.routes) if iter_routes is not None else client.app.routes
+        routes = [r for r in all_routes if (getattr(r, "path", None) or "").startswith(som.API_PREFIX)]
         self.assertEqual(len(routes), 12)
         with patch.object(som, "_style_path", side_effect=AssertionError("unauthorized side effect")):
             for route in routes:
@@ -499,6 +504,27 @@ class AuthTests(unittest.TestCase):
         with TestClient(app) as client:
             self.assert_all_routes(client, 401)
             self.assertEqual(client.get(som.API_PREFIX + "/styles", headers={"x-test-auth": "test-token"}).status_code, 200)
+
+    def test_prefixed_login_check_keeps_router_guard(self):
+        from fastapi import APIRouter
+
+        app = FastAPI()
+
+        def require_access():
+            raise HTTPException(status_code=401)
+
+        router = APIRouter(prefix="/gradio_api", dependencies=[Depends(require_access)])
+
+        @router.get("/login_check")
+        def login_check():
+            return None
+
+        app.include_router(router)
+        with gr.Blocks(analytics_enabled=False) as demo:
+            gr.HTML("isolated test")
+        som.api_style_editor(demo, app)
+        with TestClient(app) as client:
+            self.assert_all_routes(client, 401)
 
     def test_unrecognized_hosts_register_no_routes(self):
         for demo, auth in ((object(), None), (None, None), (None, "enabled")):

@@ -889,15 +889,23 @@ def _reload_host_styles() -> str | None:
 
 
 def _host_auth_dependencies(demo: gr.Blocks | None, app: FastAPI) -> list:
+    # FastAPI can keep included routers nested instead of flattening app.routes.
+    from fastapi import routing
+
+    iter_routes = getattr(routing, "iter_route_contexts", None)
+    routes = tuple(iter_routes(app.routes)) if iter_routes is not None else app.routes
     # Reuse the host's complete dependency graph, including nested cookie/Basic guards.
     if demo is not None:
-        for route in app.routes:
-            if getattr(route, "path", None) == "/login_check" and "GET" in getattr(route, "methods", set()):
-                return [Depends(route.endpoint)]
+        for path in ("/gradio_api/login_check", "/login_check"):
+            for route in routes:
+                if getattr(route, "path", None) == path and "GET" in (getattr(route, "methods", None) or ()):
+                    endpoint = getattr(route, "endpoint", None)
+                    if callable(endpoint):
+                        return [*getattr(route, "dependencies", ()), Depends(endpoint)]
         raise RuntimeError("Style Order Manager: host Gradio login_check unavailable; API disabled")
 
-    for route in app.routes:
-        if getattr(route, "path", None) == "/sdapi/v1/options" and "GET" in getattr(route, "methods", set()):
+    for route in routes:
+        if getattr(route, "path", None) == "/sdapi/v1/options" and "GET" in (getattr(route, "methods", None) or ()):
             dependencies = list(route.dependencies)
             if getattr(getattr(shared, "cmd_opts", None), "api_auth", None) and not dependencies:
                 break
